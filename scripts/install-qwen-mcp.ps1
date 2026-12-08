@@ -72,11 +72,11 @@ if (-not (Test-Path $node)) {
     if ($c) { $node = $c.Source } else { throw 'node.exe not found. Install Node 18+ (winget install OpenJS.NodeJS.LTS) and re-run.' }
 }
 
-# The server uses global fetch, which only exists from Node 18.
+# The server uses Node 18+ stdlib APIs (node:http/https, Object.hasOwn).
 $nodeVersion = (& $node --version).Trim()
 $major = 0
 if ($nodeVersion -match '^v(\d+)') { $major = [int]$matches[1] }
-if ($major -lt 18) { throw "Node $nodeVersion is too old - qwen-mcp needs >= 18 for global fetch." }
+if ($major -lt 18) { throw "Node $nodeVersion is too old - qwen-mcp needs >= 18." }
 
 # ----------------------------------------------------------------- server ----
 $server = Join-Path (Split-Path $PSScriptRoot -Parent) 'mcp\qwen-mcp\index.js'
@@ -115,8 +115,12 @@ if ($claude) {
         $registered = $true
     } else {
         if ($exists) {
-            Write-Host "    replacing existing '$Name'" -ForegroundColor DarkGray
-            $rm = Invoke-Native $claude.Source @('mcp', 'remove', $Name)
+            Write-Host "    replacing existing '$Name' (scope: $Scope)" -ForegroundColor DarkGray
+            $rm = Invoke-Native $claude.Source @('mcp', 'remove', $Name, '-s', $Scope)
+            if ($rm.ExitCode -ne 0) {
+                # Fall back without -s in case the existing entry lives in another scope.
+                $rm = Invoke-Native $claude.Source @('mcp', 'remove', $Name)
+            }
             $rm.Output | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkGray }
         }
         $add = Invoke-Native $claude.Source @('mcp', 'add', $Name, '-s', $Scope, '-e', "OLLAMA_HOST=$OllamaHost", '--', $node, $server)
@@ -134,18 +138,25 @@ if ($claude) {
 
 # -------------------------------------------------- route 2: merge the JSON ---
 if (-not $registered) {
-    $cfg = Join-Path $env:USERPROFILE '.claude.json'
-    Write-Host "  Merging into $cfg" -ForegroundColor Cyan
+    if ($Scope -eq 'local') {
+        Write-Warning 'Direct JSON merge cannot safely target Claude Code local scope (stored per-project inside ~/.claude.json). Use the claude CLI or -Scope user/project.'
+    } else {
+        $cfg = if ($Scope -eq 'project') {
+            Join-Path (Get-Location).ProviderPath '.mcp.json'
+        } else {
+            Join-Path $env:USERPROFILE '.claude.json'
+        }
+        Write-Host "  Merging into $cfg (scope: $Scope)" -ForegroundColor Cyan
 
-    $bak = Backup-IfExists $cfg
+        $bak = Backup-IfExists $cfg
 
-    # The edit is done in Node, not PowerShell. Windows PowerShell 5.1's
-    # ConvertFrom-Json folds key case and hard-fails on an object holding both
-    # "C:/proj" and "c:/proj" - which a real ~/.claude.json does, because it keys
-    # projects by path. ConvertTo-Json would also need a depth guess and emits a
-    # BOM that JSON.parse rejects. Node is already required for this server and
-    # round-trips the file exactly.
-    $merger = @'
+        # The edit is done in Node, not PowerShell. Windows PowerShell 5.1's
+        # ConvertFrom-Json folds key case and hard-fails on an object holding both
+        # "C:/proj" and "c:/proj" - which a real ~/.claude.json does, because it keys
+        # projects by path. ConvertTo-Json would also need a depth guess and emits a
+        # BOM that JSON.parse rejects. Node is already required for this server and
+        # round-trips the file exactly.
+        $merger = @'
 const fs = require('fs');
 const [cfgPath, name, command, serverPath, ollamaHost, force] = process.argv.slice(2);
 
@@ -156,7 +167,7 @@ if (fs.existsSync(cfgPath)) {
 }
 const beforeKeys = Object.keys(root).length;
 
-if (!root.mcpServers || typeof root.mcpServers !== 'object') root.mcpServers = {};
+if (!root.mcpServers || typeof root.mcpServers !== 'object' || Array.isArray(root.mcpServers)) root.mcpServers = {};
 if (root.mcpServers[name] && force !== 'true') {
     console.error(`'${name}' already exists in ${cfgPath}. Re-run with -Force to replace it.`);
     process.exit(2);
@@ -173,30 +184,33 @@ if (back.mcpServers[name].command !== command || Object.keys(back).length < befo
 console.log(`merged ${name} into mcpServers (${Object.keys(back.mcpServers).length} servers, ${Object.keys(back).length} top-level keys)`);
 '@
 
-    $mergerPath = Join-Path $env:TEMP 'qwen-mcp-merge.js'
-    # Set-Content -Encoding UTF8 emits a BOM on Windows PowerShell 5.1. Node
-    # happens to strip one from CommonJS source, but writing a BOM into a file
-    # meant to be read as UTF-8 is the exact trap this repo keeps hitting.
-    [System.IO.File]::WriteAllText($mergerPath, $merger, (New-Object System.Text.UTF8Encoding $false))
+        $mergerPath = Join-Path $env:TEMP "qwen-mcp-merge-$PID.js"
+        # Set-Content -Encoding UTF8 emits a BOM on Windows PowerShell 5.1. Node
+        # happens to strip one from CommonJS source, but writing a BOM into a file
+        # meant to be read as UTF-8 is the exact trap this repo keeps hitting.
+        [System.IO.File]::WriteAllText($mergerPath, $merger, (New-Object System.Text.UTF8Encoding $false))
 
-    $forceFlag = 'false'
-    if ($Force) { $forceFlag = 'true' }
-    $merge = Invoke-Native $node @($mergerPath, $cfg, $Name, $node, $server, $OllamaHost, $forceFlag)
-    $merge.Output | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-    Remove-Item $mergerPath -Force -ErrorAction Ignore
+        $forceFlag = 'false'
+        if ($Force) { $forceFlag = 'true' }
+        $merge = Invoke-Native $node @($mergerPath, $cfg, $Name, $node, $server, $OllamaHost, $forceFlag)
+        $merge.Output | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+        Remove-Item $mergerPath -Force -ErrorAction Ignore
 
-    if ($merge.ExitCode -eq 0) {
-        $registered = $true
-        Write-Host "    merged '$Name' into mcpServers" -ForegroundColor Green
-    } elseif ($merge.ExitCode -eq 2) {
-        Write-Host "    '$Name' already present - left untouched. Re-run with -Force to replace it." -ForegroundColor Yellow
-        $registered = $true
-    } else {
-        if ($bak) {
-            Copy-Item $bak $cfg -Force
-            Write-Warning "Verification failed - restored $cfg from the backup. Nothing was changed."
+        if ($merge.ExitCode -eq 0) {
+            $registered = $true
+            Write-Host "    merged '$Name' into mcpServers" -ForegroundColor Green
+        } elseif ($merge.ExitCode -eq 2) {
+            # Nothing was written; remove the redundant backup created above.
+            if ($bak) { Remove-Item $bak -Force -ErrorAction Ignore }
+            Write-Host "    '$Name' already present - left untouched. Re-run with -Force to replace it." -ForegroundColor Yellow
+            $registered = $true
         } else {
-            Write-Warning 'Verification failed and there was no backup to restore.'
+            if ($bak) {
+                Copy-Item $bak $cfg -Force
+                Write-Warning "Verification failed - restored $cfg from the backup. Nothing was changed."
+            } else {
+                Write-Warning 'Verification failed and there was no backup to restore.'
+            }
         }
     }
 }

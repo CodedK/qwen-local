@@ -114,7 +114,7 @@ Even so, context was the deciding factor on an 8 GB card: 16384 ran at 39.8 tok/
 | ≤ 64 GB | Qwen3-Coder-Next 80B-A3B | Qwen3.8-27B Q6_K | needs ≥64 GB RAM |
 | > 64 GB | Qwen3-Coder-Next Q8_0 | Qwen3.8-27B Q8_0 | |
 
-RAM gates the top tiers independently: Qwen3-Coder-Next is 52 GB at Q4 and is
+RAM gates the top tiers independently: Qwen3-Coder-Next is ~48 GB at Q4 and is
 auto-downgraded below 64 GB of system RAM.
 
 ---

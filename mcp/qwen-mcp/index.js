@@ -13,6 +13,8 @@
 
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 
 const SERVER_NAME = 'qwen-mcp';
@@ -66,46 +68,85 @@ class InvalidParams extends Error {}
 
 // ------------------------------------------------------------------- http ---
 
-async function httpJson(url, { method = 'GET', body, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res;
-    try {
-        res = await fetch(url, {
-            method,
-            signal: controller.signal,
-            headers: body ? { 'content-type': 'application/json' } : undefined,
-            body: body ? JSON.stringify(body) : undefined
+// Uses node:http/https rather than global fetch(): Node's undici fetch enforces
+// a hardcoded 300s headersTimeout, which aborts long non-streaming Ollama calls
+// well before QWEN_MCP_TIMEOUT (900s default) and reports them as "fetch failed".
+function httpJson(url, { method = 'GET', body, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+    return new Promise((resolve, reject) => {
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(url);
+        } catch (err) {
+            return reject(new ToolFailure(`Invalid Ollama URL "${url}": ${err.message}`));
+        }
+        const transport = parsedUrl.protocol === 'https:' ? https : http;
+        const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+        const headers = payload
+            ? { 'content-type': 'application/json', 'content-length': String(payload.length) }
+            : undefined;
+
+        let settled = false;
+        let timedOut = false;
+        const finish = (err, val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve(val);
+        };
+
+        const req = transport.request(parsedUrl, { method, headers }, res => {
+            const chunks = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                let parsed = null;
+                try { parsed = text ? JSON.parse(text) : null; } catch { /* handled below */ }
+
+                const status = res.statusCode || 0;
+                if (status < 200 || status >= 300) {
+                    const detail = (parsed && parsed.error) ? JSON.stringify(parsed.error) : text.slice(0, 500);
+                    const err = new ToolFailure(`Ollama returned HTTP ${status}: ${detail}`);
+                    err.status = status;
+                    return finish(err);
+                }
+                if (parsed === null) {
+                    return finish(new ToolFailure(`Ollama returned unparseable JSON: ${text.slice(0, 300)}`));
+                }
+                finish(null, parsed);
+            });
+            res.on('error', err => {
+                if (timedOut) return;
+                finish(new ToolFailure(`Error reading response from Ollama at ${OLLAMA} (${err && err.message ? err.message : err}).`));
+            });
         });
-    } catch (err) {
-        if (err && err.name === 'AbortError') {
-            throw new ToolFailure(
+
+        // Disable the default socket inactivity timeout; the wall-clock timer below
+        // governs the full request lifecycle (connect, headers, and body).
+        req.setTimeout(0);
+
+        const timer = setTimeout(() => {
+            timedOut = true;
+            req.destroy();
+            finish(new ToolFailure(
                 `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Ollama at ${OLLAMA}. ` +
                 'A big model on a weak box can genuinely take this long: raise QWEN_MCP_TIMEOUT ' +
                 '(seconds), lower max_tokens, or switch to a smaller model.'
-            );
-        }
-        throw new ToolFailure(
-            `Cannot reach Ollama at ${OLLAMA} (${err && err.message ? err.message : err}). ` +
-            'Start it with "%LOCALAPPDATA%\\Programs\\Ollama\\ollama.exe serve" - the tray app does ' +
-            'not always start the server. Set OLLAMA_HOST if it listens elsewhere.'
-        );
-    } finally {
-        clearTimeout(timer);
-    }
+            ));
+        }, timeoutMs);
 
-    const text = await res.text();
-    let parsed = null;
-    try { parsed = text ? JSON.parse(text) : null; } catch { /* handled below */ }
+        req.on('error', err => {
+            if (timedOut) return;
+            finish(new ToolFailure(
+                `Cannot reach Ollama at ${OLLAMA} (${err && err.message ? err.message : err}). ` +
+                'Start it with "%LOCALAPPDATA%\\Programs\\Ollama\\ollama.exe serve" - the tray app does ' +
+                'not always start the server. Set OLLAMA_HOST if it listens elsewhere.'
+            ));
+        });
 
-    if (!res.ok) {
-        const detail = (parsed && parsed.error) ? JSON.stringify(parsed.error) : text.slice(0, 500);
-        const err = new ToolFailure(`Ollama returned HTTP ${res.status}: ${detail}`);
-        err.status = res.status;
-        throw err;
-    }
-    if (parsed === null) throw new ToolFailure(`Ollama returned unparseable JSON: ${text.slice(0, 300)}`);
-    return parsed;
+        if (payload) req.write(payload);
+        req.end();
+    });
 }
 
 async function installedTags() {
@@ -158,7 +199,21 @@ async function readContextFiles(files) {
             throw new ToolFailure(`Attached files exceed the ${LIMITS.totalFileBytes / 1024} KB total cap. Send fewer files.`);
         }
 
-        const text = await readFile(real, 'utf8');
+        const buf = await readFile(real);
+        let text;
+        const isUtf32Le = buf.length >= 4 && buf[0] === 0xFF && buf[1] === 0xFE && buf[2] === 0x00 && buf[3] === 0x00;
+        if (!isUtf32Le && buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+            // Windows PowerShell 5.1 '>' / Out-File defaults to UTF-16 LE with BOM.
+            text = buf.subarray(2).toString('utf16le');
+        } else if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+            const body = Buffer.from(buf.subarray(2));
+            if (body.length % 2 === 1) throw new ToolFailure(`${raw} looks binary, not text.`);
+            body.swap16();
+            text = body.toString('utf16le');
+        } else {
+            if (buf.includes(0)) throw new ToolFailure(`${raw} looks binary, not text.`);
+            text = buf.toString('utf8').replace(/^\uFEFF/, '');
+        }
         if (text.includes('\0')) throw new ToolFailure(`${raw} looks binary, not text.`);
         out.push({ label: path.relative(root, real) || path.basename(real), text });
     }
@@ -198,7 +253,8 @@ function requireNumber(args, key, min, max, { integer = false } = {}) {
 
 function parseAskArgs(args) {
     const prompt = requireString(args, 'prompt', { required: true, max: LIMITS.promptChars });
-    const model = requireString(args, 'model') || DEFAULT_MODEL;
+    const rawModel = requireString(args, 'model');
+    const model = (rawModel && rawModel.trim()) || DEFAULT_MODEL;
     const system = requireString(args, 'system', { max: LIMITS.promptChars });
     const maxTokens = requireNumber(args, 'max_tokens', 1, LIMITS.maxTokens, { integer: true });
     const temperature = requireNumber(args, 'temperature', 0, 2);
@@ -382,7 +438,8 @@ async function listQwenModels() {
     const rows = models.map(m => {
         const d = m.details || {};
         const families = d.families || (d.family ? [d.family] : []);
-        const moe = families.some(f => /moe/i.test(f));
+        // qwen3-coder-next reports family "qwen3next" (80B-A3B MoE) without "moe" in the name.
+        const moe = families.some(f => /moe|qwen3next/i.test(f));
         const sizeGB = round1(m.size / GB);
         // Weights plus a small allowance for a modest KV cache. Deliberately not
         // bigger: measured on an 8 GB card, a 5.8 GB tag sits fully in VRAM at
@@ -520,62 +577,64 @@ function send(msg) {
     process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
-function replyResult(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function replyError(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
+function makeResult(id, result) { return { jsonrpc: '2.0', id, result }; }
+function makeError(id, code, message) { return { jsonrpc: '2.0', id, error: { code, message } }; }
+function replyError(id, code, message) { send(makeError(id, code, message)); }
 
 async function dispatch(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+        const errId = (msg && typeof msg === 'object' && Object.hasOwn(msg, 'id')) ? msg.id : null;
+        return makeError(errId, -32600, 'Invalid Request: expected a JSON-RPC 2.0 request object.');
+    }
+
     const { id, method, params } = msg;
-    const isNotification = id === undefined || id === null;
+    const isNotification = !Object.hasOwn(msg, 'id');
 
     switch (method) {
         case 'initialize': {
+            if (isNotification) return null;
             const asked = params && params.protocolVersion;
             const version = SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0];
-            replyResult(id, {
+            return makeResult(id, {
                 protocolVersion: version,
                 capabilities: { tools: { listChanged: false } },
                 serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
             });
-            return;
         }
         case 'notifications/initialized':
         case 'notifications/cancelled':
-            return;                                  // notifications get no reply
+            return null;                             // notifications get no reply
         case 'ping':
-            if (!isNotification) replyResult(id, {});
-            return;
+            return isNotification ? null : makeResult(id, {});
         case 'tools/list':
-            replyResult(id, { tools: TOOLS });
-            return;
+            return isNotification ? null : makeResult(id, { tools: TOOLS });
         case 'tools/call': {
+            if (isNotification) return null;
             const name = params && params.name;
-            const handler = HANDLERS[name];
+            const handler = (typeof name === 'string' && Object.hasOwn(HANDLERS, name)) ? HANDLERS[name] : null;
             if (!handler) {
-                replyError(id, -32602, `Unknown tool "${name}". Available: ${Object.keys(HANDLERS).join(', ')}.`);
-                return;
+                return makeError(id, -32602, `Unknown tool "${name}". Available: ${Object.keys(HANDLERS).join(', ')}.`);
             }
             const args = (params && params.arguments) || {};
             if (typeof args !== 'object' || Array.isArray(args)) {
-                replyError(id, -32602, 'Tool arguments must be an object.');
-                return;
+                return makeError(id, -32602, 'Tool arguments must be an object.');
             }
             try {
-                replyResult(id, await handler(args));
+                return makeResult(id, await handler(args));
             } catch (err) {
                 if (err instanceof InvalidParams) {
-                    replyError(id, -32602, err.message);
-                } else if (err instanceof ToolFailure) {
+                    return makeError(id, -32602, err.message);
+                }
+                if (err instanceof ToolFailure) {
                     // Runtime trouble is a tool result, not a protocol fault: the
                     // calling model can read it and pick a different model or retry.
-                    replyResult(id, { isError: true, content: [{ type: 'text', text: err.message }] });
-                } else {
-                    replyResult(id, { isError: true, content: [{ type: 'text', text: `qwen-mcp internal error: ${err && err.stack ? err.stack : err}` }] });
+                    return makeResult(id, { isError: true, content: [{ type: 'text', text: err.message }] });
                 }
+                return makeResult(id, { isError: true, content: [{ type: 'text', text: `qwen-mcp internal error: ${err && err.stack ? err.stack : err}` }] });
             }
-            return;
         }
         default:
-            if (!isNotification) replyError(id, -32601, `Method not found: ${method}`);
+            return isNotification ? null : makeError(id, -32601, `Method not found: ${method}`);
     }
 }
 
@@ -588,17 +647,24 @@ async function handleLine(line) {
         return;
     }
     if (Array.isArray(msg)) {
-        for (const m of msg) await dispatch(m);      // pre-2025-06-18 batching
+        if (msg.length === 0) {
+            replyError(null, -32600, 'Invalid Request: empty batch.');
+            return;
+        }
+        const responses = [];
+        for (const m of msg) {
+            const resp = await dispatch(m);
+            if (resp) responses.push(resp);
+        }
+        if (responses.length > 0) send(responses);
         return;
     }
-    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
-        replyError(msg && msg.id !== undefined ? msg.id : null, -32600, 'Invalid Request: expected a JSON-RPC 2.0 object.');
-        return;
-    }
-    await dispatch(msg);
+    const resp = await dispatch(msg);
+    if (resp) send(resp);
 }
 
 let buffer = '';
+let discarding = false;
 
 // Every handler still running. Requests are dispatched concurrently: send() is
 // one synchronous stdout.write of a complete frame, so frames cannot interleave
@@ -621,25 +687,43 @@ async function drain() {
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => {
     buffer += chunk;
-    if (buffer.length > LIMITS.rpcLineBytes) {
-        buffer = '';
-        replyError(null, -32600, 'Invalid Request: message exceeded the 16 MB frame cap.');
-        return;
-    }
     let nl;
     while ((nl = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, nl).trim();
+        const rawLine = buffer.slice(0, nl);
         buffer = buffer.slice(nl + 1);
+        if (discarding) {
+            discarding = false;
+            continue;
+        }
+        if (rawLine.length > LIMITS.rpcLineBytes) {
+            replyError(null, -32600, 'Invalid Request: message exceeded the 16 MB frame cap.');
+            continue;
+        }
+        const line = rawLine.trim();
         if (line) dispatchLine(line);
+    }
+    if (discarding) {
+        buffer = '';
+    } else if (buffer.length > LIMITS.rpcLineBytes) {
+        buffer = '';
+        discarding = true;
+        replyError(null, -32600, 'Invalid Request: message exceeded the 16 MB frame cap.');
     }
 });
 
 // Exiting the instant stdin closes discards every handler still awaiting the
 // filesystem or Ollama - only work that settles on the microtask queue would
-// ever reply, which is why a piped tools/call used to print nothing. Drain
-// first. The wait is bounded by GEN_TIMEOUT_MS, which aborts the longest thing
-// that can be in flight.
-process.stdin.on('end', () => { drain().then(() => process.exit(0), () => process.exit(0)); });
+// ever reply, which is why a piped tools/call used to print nothing. Flush any
+// trailing non-newline-terminated frame and drain first. The wait is bounded by
+// GEN_TIMEOUT_MS, which aborts the longest thing that can be in flight.
+process.stdin.on('end', () => {
+    if (!discarding) {
+        const tail = buffer.trim();
+        buffer = '';
+        if (tail) dispatchLine(tail);
+    }
+    drain().then(() => process.exit(0), () => process.exit(0));
+});
 
 // A drained but orphaned server can finish writing into a pipe whose reader has
 // gone. EPIPE there is expected, not a crash.

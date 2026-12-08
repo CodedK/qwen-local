@@ -38,6 +38,20 @@ function Write-Step([string]$msg) {
     Write-Host '  ---------------------------------------------------------------'
 }
 function Test-Cmd([string]$n) { return [bool](Get-Command $n -ErrorAction Ignore) }
+# On PS 5.1, merging a native command's stderr into the pipeline under
+# ErrorActionPreference='Stop' turns any warning (npm warn, Electron notices)
+# into a terminating NativeCommandError. Relax EAP around native invocations.
+function Invoke-Native {
+    param([string]$Exe, [string[]]$Arguments)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Exe @Arguments 2>&1
+        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $out }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
 
 Write-Host ''
 Write-Host '  qwen-local installer' -ForegroundColor Green
@@ -51,17 +65,27 @@ if (-not (Test-Cmd 'winget')) {
 }
 Write-Host '    winget    ok'
 
-if (Test-Cmd 'node') {
-    $nodeMajor = [int](((& node -v) -replace '^v', '') -split '\.')[0]
+$nodeExe = $null
+$nodeCmd = Get-Command 'node' -ErrorAction Ignore
+if ($nodeCmd) {
+    $nodeExe = $nodeCmd.Source
+} elseif (Test-Path (Join-Path $env:ProgramFiles 'nodejs\node.exe')) {
+    $nodeExe = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+}
+
+if ($nodeExe) {
+    $nodeMajor = [int](((& $nodeExe -v) -replace '^v', '') -split '\.')[0]
     if ($nodeMajor -lt 22) {
         Write-Warning "    Node $nodeMajor found; Qwen Code CLI needs >= 22. Installing current LTS."
         winget install --id OpenJS.NodeJS.LTS --exact --silent --accept-package-agreements --accept-source-agreements | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warning "    winget Node install exited $LASTEXITCODE." }
     } else {
         Write-Host "    node      ok (v$nodeMajor)"
     }
 } else {
     Write-Host '    node      missing - installing LTS'
     winget install --id OpenJS.NodeJS.LTS --exact --silent --accept-package-agreements --accept-source-agreements | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "    winget Node install exited $LASTEXITCODE." }
 }
 
 if (Test-Cmd 'code') { Write-Host '    vscode    ok' }
@@ -105,16 +129,15 @@ $vramGB = [double]$hw.usableVramGB
 if ($vramGB -ge 20) {
     # Weights and KV both fit on the card. Afford a long context, keep a second
     # small model (the FIM autocomplete) resident so it stops evicting the agent,
-    # and reload rarely - a cold load of a 17 GB model is ~50 s.
+    # and reload rarely - a cold load of a 17 GB model is ~12-50 s.
     #
-    # CAUTION, UNVERIFIED: on a 24 GB card maxLoaded 2 is tight, and the sum is
-    # only just under the line - ~17.3 GB agent + ~1.7 GB KV at 32768/q8_0 +
-    # ~1.8 GB FIM model + whatever the desktop compositor holds. There is no
-    # working way to reserve VRAM for the compositor (see the OLLAMA_GPU_OVERHEAD
-    # note below), so this relies on llama.cpp's fit pass offloading honestly.
-    # After the first benchmark on a new card, check `ollama ps`: if the agent
-    # shows a CPU split, or reports 100% GPU while tok/s is an order of magnitude
-    # low, drop maxLoaded to 1 before touching anything else.
+    # Tight on a 24 GB card driving displays (measured on RTX 3090): 20.4 GB
+    # agent (ctx 32768) + 2.2 GB qwen-fim (ctx 4096) = 22.6 GB, leaving ~1.9 GB
+    # for the desktop. Works idle (1.5 GB; measured 169.9 tok/s with both loaded)
+    # and pages when the desktop is busy (~4.3 GB). There is no working way to
+    # reserve VRAM for the compositor (see OLLAMA_GPU_OVERHEAD below). If a
+    # benchmark shows a CPU split or single-digit prompt tok/s at "100% GPU",
+    # close VRAM-heavy desktop apps or drop maxLoaded to 1.
     $ctxLen = 32768; $maxLoaded = 2; $keepAlive = '60m'
 } elseif ($vramGB -ge 10) {
     $ctxLen = 32768; $maxLoaded = 1; $keepAlive = '30m'
@@ -167,9 +190,12 @@ function Test-OllamaUp {
     catch { return $false }
 }
 
-if (Test-OllamaUp) {
-    # Running, but possibly without the tuning above. Restart so it picks it up.
+$ollamaProcs = @(Get-Process 'ollama', 'ollama app' -ErrorAction Ignore)
+if ((Test-OllamaUp) -or $ollamaProcs.Count -gt 0) {
+    # Running (or starting from the winget installer), possibly without the
+    # tuning above. Stop and restart so the server inherits the new env vars.
     Write-Host '    already running - restarting to apply tuning'
+    $ollamaProcs | Stop-Process -Force -ErrorAction Ignore
     Get-Process 'ollama', 'ollama app' -ErrorAction Ignore | Stop-Process -Force -ErrorAction Ignore
     Start-Sleep -Seconds 2
 }
@@ -189,6 +215,9 @@ if ($SkipModels) {
     $pullArgs = @{}
     if ($All) { $pullArgs['All'] = $true }
     & (Join-Path $PSScriptRoot 'pull-models.ps1') @pullArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning '    One or more model pulls failed; continuing with whichever models succeeded.'
+    }
 
     Write-Step 'Building tuned aliases'
     & (Join-Path $PSScriptRoot 'create-modelfiles.ps1')
@@ -202,24 +231,53 @@ if ($SkipClients) {
 
     Write-Host '    Qwen Code CLI ...'
     # MUST be npm.cmd: the `npm` PowerShell shim mangles arguments when invoked
-    # with & and fails with 'Unknown command: "pm"'.
-    $npmExe = if (Get-Command 'npm.cmd' -ErrorAction Ignore) { 'npm.cmd' } else { 'npm' }
-    & $npmExe install -g '@qwen-code/qwen-code@latest' 2>&1 |
-        Where-Object { $_ -match 'added|changed|up to date|npm error' } |
-        ForEach-Object { "      $_" }
-    if (-not (Get-Command 'qwen' -ErrorAction Ignore)) {
+    # with & and fails with 'Unknown command: "pm"'. Fall back to Program Files
+    # so a fresh machine where step 1 just installed Node works before a new shell.
+    $npmExe = $null
+    $npmCmd = Get-Command 'npm.cmd' -ErrorAction Ignore
+    if ($npmCmd) {
+        $npmExe = $npmCmd.Source
+    } elseif (Test-Path (Join-Path $env:ProgramFiles 'nodejs\npm.cmd')) {
+        $npmExe = Join-Path $env:ProgramFiles 'nodejs\npm.cmd'
+    } else {
+        $npmFallback = Get-Command 'npm' -ErrorAction Ignore
+        if ($npmFallback) { $npmExe = $npmFallback.Source }
+    }
+    if (-not $npmExe) {
+        Write-Warning '      npm not found (even after Node install) - open a new terminal and run:'
+        Write-Warning '        npm.cmd install -g @qwen-code/qwen-code@latest'
+    } else {
+        $npmRes = Invoke-Native $npmExe @('install', '-g', '@qwen-code/qwen-code@latest')
+        $npmRes.Output |
+            Where-Object { "$_" -match 'added|changed|up to date|npm error' } |
+            ForEach-Object { "      $_" }
+        if ($npmRes.ExitCode -ne 0) {
+            Write-Warning "      npm install exited $($npmRes.ExitCode)."
+        }
+    }
+    $qwenCmd = Get-Command 'qwen.cmd' -ErrorAction Ignore
+    if (-not $qwenCmd) { $qwenCmd = Get-Command 'qwen' -ErrorAction Ignore }
+    $qwenExe = if ($qwenCmd) { $qwenCmd.Source } elseif (Test-Path (Join-Path $env:APPDATA 'npm\qwen.cmd')) { Join-Path $env:APPDATA 'npm\qwen.cmd' } else { $null }
+    if (-not $qwenExe) {
         Write-Warning '      qwen CLI still not on PATH - open a new terminal, or install manually:'
         Write-Warning '        npm.cmd install -g @qwen-code/qwen-code@latest'
     } else {
-        Write-Host ("      qwen {0} ok" -f ((& qwen --version 2>$null) | Select-Object -First 1)) -ForegroundColor Green
+        $qVer = Invoke-Native $qwenExe @('--version')
+        $verLine = ($qVer.Output | Where-Object { $_ -is [string] -and $_.Trim() } | Select-Object -First 1)
+        if (-not $verLine) { $verLine = ($qVer.Output | Select-Object -First 1) }
+        Write-Host ("      qwen {0} ok" -f $verLine) -ForegroundColor Green
     }
 
     if (Test-Cmd 'code') {
         foreach ($ext in @('saoudrizwan.claude-dev', 'Continue.continue')) {
             Write-Host "    $ext ..."
-            & code --install-extension $ext --force 2>&1 |
-                Where-Object { $_ -match 'successfully installed|already installed' } |
+            $extRes = Invoke-Native 'code' @('--install-extension', $ext, '--force')
+            $extRes.Output |
+                Where-Object { "$_" -match 'successfully installed|already installed' } |
                 ForEach-Object { "      $_" }
+            if ($extRes.ExitCode -ne 0) {
+                Write-Warning "      code --install-extension $ext exited $($extRes.ExitCode)."
+            }
         }
     }
 
@@ -237,12 +295,13 @@ if (-not $SkipBenchmark -and -not $SkipModels) {
 }
 
 # ----------------------------------------------------------------- done ------
+$chatAlias = if ($hw.recommended.uncensored -match 'Qwen3\.8-27B' -and -not $All) { 'qwen38-27b' } else { 'qwen38-9b' }
 Write-Host ''
 Write-Host '  ===============================================================' -ForegroundColor Green
 Write-Host '   Done.' -ForegroundColor Green
 Write-Host ''
 Write-Host '   Terminal agent :  cd <project>  then  qwen'
-Write-Host '   Direct chat    :  ollama run qwen38-9b'
+Write-Host "   Direct chat    :  ollama run $chatAlias"
 Write-Host '   Check split    :  ollama ps'
 Write-Host ''
 Write-Host '   Cline needs one manual step - see docs/clients.md'

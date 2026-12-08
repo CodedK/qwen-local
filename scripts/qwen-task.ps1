@@ -74,11 +74,13 @@ if (-not (Test-Path $ollama)) { $ollama = (Get-Command ollama -ErrorAction Stop)
 
 # ------------------------------------------------------------------ helpers --
 
-function Backup-IfExists([string]$path) {
+function Backup-ToTemp([string]$path) {
     if (Test-Path $path) {
-        $bak = "$path.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        # Store the backup in TEMP rather than inside the target repo so neither
+        # the model nor a -KeepSettings run can leave a .bak file in git status.
+        $bak = Join-Path $env:TEMP ("qwen-task-settings-$PID-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.bak')
         Copy-Item $path $bak -Force
-        Write-Host "    backed up existing -> $(Split-Path $bak -Leaf)" -ForegroundColor DarkGray
+        Write-Host "    backed up existing -> $bak" -ForegroundColor DarkGray
         return $bak
     }
     return $null
@@ -344,11 +346,16 @@ function Set-WorkspaceApprovalMode {
         New-Item -ItemType Directory -Force -Path $wsDir | Out-Null
         $script:wsDirCreated = $true
     }
-    $script:wsBackup = Backup-IfExists $wsFile
+    $script:wsBackup = Backup-ToTemp $wsFile
     if ($script:wsExisted) {
-        $ws = Get-Content $wsFile -Raw | ConvertFrom-Json
-        if (-not $ws.PSObject.Properties['tools']) {
-            $ws | Add-Member -NotePropertyName 'tools' -NotePropertyValue ([pscustomobject]@{})
+        $rawWs = Get-Content $wsFile -Raw
+        $ws = if ($rawWs -and $rawWs.Trim()) { $rawWs | ConvertFrom-Json } else { [pscustomobject]@{} }
+        if (-not $ws.PSObject.Properties['tools'] -or $null -eq $ws.tools) {
+            if ($ws.PSObject.Properties['tools']) {
+                $ws.tools = [pscustomobject]@{}
+            } else {
+                $ws | Add-Member -NotePropertyName 'tools' -NotePropertyValue ([pscustomobject]@{})
+            }
         }
         if ($ws.tools.PSObject.Properties['approvalMode']) {
             $ws.tools.approvalMode = $ApprovalMode
@@ -489,7 +496,16 @@ try {
             Write-Host ''
             Write-Host "  TIMEOUT after $TimeoutSec s - killing the process tree." -ForegroundColor Yellow
             # /T because the shim fallback path leaves node as a child of cmd.exe.
-            & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null
+            # Relax ErrorActionPreference around 2>&1: on PS 5.1, taskkill stderr
+            # (e.g. a child process that already exited) would throw under Stop
+            # and skip the entire post-run review/diff section below.
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             [void]$proc.WaitForExit(10000)
             break
         }
@@ -580,10 +596,11 @@ Write-Host '  new untracked files:' -ForegroundColor Cyan
 if ($newFiles.Count -gt 0) { $newFiles | ForEach-Object { Write-Host "    $_" } }
 else { Write-Host '    (none)' -ForegroundColor DarkGray }
 
-# 'diff HEAD' covers staged and unstaged together. With no commits HEAD does not
-# resolve, and there nothing can be tracked-but-uncommitted, so --cached is the
-# equivalent view.
-if ($hasCommits) { $diffArgs = @('diff', 'HEAD') } else { $diffArgs = @('diff', '--cached') }
+# 'diff HEAD' covers staged and unstaged together. Use $hasCommitsNow so if an
+# unborn repo gained its first commit during the run, unstaged follow-up edits
+# still show up. With still no commits HEAD does not resolve, so use --cached.
+$hasCommitsNow = ($hasCommits -or $headMoved)
+if ($hasCommitsNow) { $diffArgs = @('diff', 'HEAD') } else { $diffArgs = @('diff', '--cached') }
 $diff = @(Invoke-Git -Root $repoRoot -Arguments $diffArgs -AllowFail)
 if ($diff.Count -gt 0) {
     Write-Host ''
@@ -597,11 +614,37 @@ Write-Host "    git -C '$repoRoot' add -A"
 Write-Host "    git -C '$repoRoot' commit -m '<what it actually did>'"
 Write-Host ''
 Write-Host '  Abandon it:' -ForegroundColor Yellow
-Write-Host "    git -C '$repoRoot' checkout -- ."
-Write-Host "    git -C '$repoRoot' clean -fd        # deletes ALL untracked files - check the list above first"
-if ($branchMade) {
-    Write-Host "    git -C '$repoRoot' checkout $origBranch"
-    Write-Host "    git -C '$repoRoot' branch -D $branchName"
+if ($hasCommits) {
+    # reset --hard reverts BOTH staged and unstaged changes; checkout -- . would
+    # leave anything the model ran 'git add' on sitting in the index.
+    $resetTarget = if ($headMoved -and $origHead) { $origHead } else { 'HEAD' }
+    Write-Host "    git -C '$repoRoot' reset --hard $resetTarget"
+    Write-Host "    git -C '$repoRoot' clean -fd        # deletes ALL untracked files - check the list above first"
+    if ($branchMade) {
+        # Detached HEAD before the run returns literal "HEAD" from --abbrev-ref;
+        # checking out $origHead actually leaves the throwaway branch.
+        $returnRef = if ($origBranch -eq 'HEAD' -and $origHead) { $origHead } else { $origBranch }
+        Write-Host "    git -C '$repoRoot' checkout $returnRef"
+        Write-Host "    git -C '$repoRoot' branch -D $branchName"
+    }
+} elseif ($headMoved) {
+    # Started with no commits and the model created the first commit(s), so
+    # $origBranch still has no ref to check out.
+    Write-Host "    git -C '$repoRoot' update-ref -d HEAD"
+    Write-Host "    git -C '$repoRoot' rm -rf --cached ."
+    Write-Host "    git -C '$repoRoot' clean -fd        # deletes ALL untracked files - check the list above first"
+    if ($branchMade) {
+        Write-Host "    git -C '$repoRoot' symbolic-ref HEAD refs/heads/$origBranch"
+    }
+} else {
+    # Unborn repo (still zero commits): neither HEAD nor branch refs exist yet.
+    if ($changed.Count -gt 0) {
+        Write-Host "    git -C '$repoRoot' rm -rf --cached ."
+    }
+    Write-Host "    git -C '$repoRoot' clean -fd        # deletes ALL untracked files - check the list above first"
+    if ($branchMade) {
+        Write-Host "    git -C '$repoRoot' symbolic-ref HEAD refs/heads/$origBranch"
+    }
 }
 Write-Host ''
 

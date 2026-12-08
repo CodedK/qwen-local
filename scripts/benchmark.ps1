@@ -26,17 +26,39 @@ $ollama = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"
 if (-not (Test-Path $ollama)) { $ollama = (Get-Command ollama -ErrorAction Stop).Source }
 
 if (-not $Models -or $Models.Count -eq 0) {
-    $Models = (& $ollama list) -split "`n" |
+    $listOut = & $ollama list
+    if ($LASTEXITCODE -ne 0) {
+        throw "ollama list failed (exit $LASTEXITCODE). Is the Ollama server running? Start it with: & '$ollama' serve"
+    }
+    $Models = @($listOut -split "`n" |
               ForEach-Object { ($_ -split '\s+')[0] } |
-              Where-Object { $_ -match '^(qwen-coder|qwen38-)' }
+              Where-Object { $_ -match '^(qwen-coder|qwen38-)' })
 }
 if (-not $Models -or $Models.Count -eq 0) { throw 'No qwen aliases found. Run create-modelfiles.ps1 first.' }
+
+# With OLLAMA_MAX_LOADED_MODELS > 1, a previously resident model (e.g. qwen-fim
+# or the prior model in this loop) can stay in VRAM and force the benchmarked
+# model to split or page. Evict other resident models before each run.
+function Clear-OtherLoadedModels([string]$keepModel) {
+    try {
+        $ps = Invoke-RestMethod -Uri "$api/api/ps" -Method Get -TimeoutSec 10
+        $keepBase = $keepModel -replace ':latest$', ''
+        foreach ($loaded in @($ps.models)) {
+            if (-not $loaded -or -not $loaded.name) { continue }
+            $loadedBase = $loaded.name -replace ':latest$', ''
+            if ($loaded.name -eq $keepModel -or $loadedBase -eq $keepBase) { continue }
+            $evictBody = (@{ model = $loaded.name; keep_alive = 0 } | ConvertTo-Json -Depth 3)
+            Invoke-RestMethod -Uri "$api/api/generate" -Method Post -Body $evictBody -ContentType 'application/json' -TimeoutSec 30 | Out-Null
+        }
+    } catch { }
+}
 
 $results = @()
 
 foreach ($m in $Models) {
     Write-Host ""
     Write-Host "  benchmarking $m ..." -ForegroundColor Cyan
+    Clear-OtherLoadedModels $m
 
     $body = @{
         model  = $m
@@ -62,7 +84,11 @@ foreach ($m in $Models) {
     $loadSec    = if ($r.load_duration)  { [math]::Round($r.load_duration / 1e9, 1) } else { 0 }
 
     # `ollama ps` is the only place the GPU/CPU split is exposed.
-    $psLine = (& $ollama ps) -split "`n" | Where-Object { $_ -match [regex]::Escape($m) } | Select-Object -First 1
+    # Anchor to the start of the NAME column so "qwen-coder" does not match
+    # "qwen-coder-next:latest" when multiple models are loaded.
+    $baseName = $m -replace ':latest$', ''
+    $namePattern = if ($m -match ':') { '^' + [regex]::Escape($m) + '\s' } else { '^' + [regex]::Escape($baseName) + '(:latest)?\s' }
+    $psLine = (& $ollama ps) -split "`n" | Where-Object { $_ -match $namePattern } | Select-Object -First 1
     $split  = if ($psLine -match '(\d+%\s*/\s*\d+%\s*CPU/GPU|\d+%\s*(GPU|CPU))') { $matches[0] } else { 'unknown' }
 
     $results += [ordered]@{
@@ -83,9 +109,10 @@ foreach ($m in $Models) {
 
 $out = Join-Path (Split-Path $PSScriptRoot -Parent) 'benchmark-results.json'
 # -Encoding UTF8 emits a BOM on PS 5.1, and a BOM'd .json is rejected by node and
-# python parsers. This file is read back by qwen-task.ps1 and by hand.
+# python parsers. Use -InputObject @(...) so PS 5.1 keeps a single-model result
+# as a JSON array rather than unwrapping it into a bare object.
 $enc = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($out, ($results | ConvertTo-Json -Depth 5), $enc)
+[System.IO.File]::WriteAllText($out, (ConvertTo-Json -InputObject @($results) -Depth 5), $enc)
 
 Write-Host ""
 Write-Host "  Saved to $out" -ForegroundColor DarkGray

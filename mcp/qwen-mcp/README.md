@@ -13,7 +13,8 @@ The MCP stdio transport is newline-delimited JSON-RPC 2.0, which is small enough
 to implement directly. The official `@modelcontextprotocol/sdk` would work too,
 but it would put an `npm install` between cloning this repo and having a working
 server. That trade is not worth it for ~120 lines of protocol, so `index.js`
-depends on nothing but Node 18+ (for global `fetch`).
+depends on nothing but Node 18+ stdlib (`node:http`/`node:https`, avoiding
+`fetch()`'s hardcoded 300s undici header timeout on long generations).
 
 ## Tools
 

@@ -69,6 +69,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'   # the progress bar renders to stdout
+$OllamaHost            = $OllamaHost.TrimEnd('/')
 
 # The console encoder is IBM437 on a default Windows box, so a non-redirected run
 # would render the answer as mojibake even though the bytes leaving stdout are
@@ -153,16 +154,24 @@ function Stop-WithError {
 }
 
 function Get-HttpErrorBody {
-    param($Exception)
-    # PS 5.1 does not surface the response body on a failed Invoke-RestMethod.
+    param($ErrorRecord)
+    # PS 7 populates ErrorDetails.Message directly (and its HttpResponseMessage
+    # has no GetResponseStream method); PS 5.1 needs the response stream.
     try {
-        $resp = $Exception.Response
+        if ($ErrorRecord -and $ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
+            return [string]$ErrorRecord.ErrorDetails.Message
+        }
+        $resp = if ($ErrorRecord -and $ErrorRecord.Exception) { $ErrorRecord.Exception.Response } else { $null }
         if (-not $resp) { return '' }
-        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
-        $text   = $reader.ReadToEnd()
-        $reader.Dispose()
-        return $text
+        if ($resp.PSObject.Methods['GetResponseStream']) {
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        if ($resp.PSObject.Properties['Content'] -and $resp.Content) {
+            return $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
     } catch { return '' }
+    return ''
 }
 
 function Get-ClosestTag {
@@ -193,10 +202,11 @@ if (-not (Test-Path $ollama)) {
     if ($cmd) { $ollama = $cmd.Source } else { $ollama = $null }
 }
 
-# ----------------------------------------------------------------- model -----
-if (-not $Model) { $Model = $env:QWEN_DELEGATE_MODEL }
-if (-not $Model) { $Model = 'qwen38-9b' }
+# Wrap the body in try/finally so any unexpected exception still restores the
+# parent console's output encoding.
+try {
 
+# ----------------------------------------------------------------- model -----
 try {
     $tagResp = Invoke-RestMethod -Uri "$OllamaHost/api/tags" -Method Get -TimeoutSec 15
 } catch {
@@ -209,6 +219,20 @@ try {
 }
 
 $tags = @($tagResp.models | ForEach-Object { $_.name })
+
+if (-not $Model) { $Model = $env:QWEN_DELEGATE_MODEL }
+if (-not $Model) {
+    # Prefer qwen38-9b on 8 GB boxes where it is installed, but fall back to
+    # installed aliases on >=12 GB cards where qwen38-9b is not pulled by default.
+    foreach ($cand in @('qwen38-9b', 'qwen-coder', 'qwen38-27b', 'qwen-coder-next')) {
+        if (($tags -contains $cand) -or ($tags -contains "${cand}:latest")) {
+            $Model = $cand
+            break
+        }
+    }
+    if (-not $Model) { $Model = 'qwen38-9b' }
+}
+
 $resolved = $null
 if ($tags -contains $Model) {
     $resolved = $Model
@@ -219,11 +243,22 @@ if ($tags -contains $Model) {
 
 if (-not $resolved) {
     $listing = $tags
-    if ($ollama) {
-        # Shell out so the message shows exactly what `ollama list` would show.
-        $listing = (& $ollama list) -split "`n" |
-                   ForEach-Object { ($_ -split '\s+')[0] } |
-                   Where-Object { $_ -and $_ -ne 'NAME' }
+    $isLocal = ($OllamaHost -match '^https?://(127\.0\.0\.1|localhost)(:\d+)?$')
+    if ($ollama -and $isLocal) {
+        # Shell out only for local hosts so a remote -OllamaHost never shows local tags.
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $cliOut = & $ollama list 2>$null
+            if ($LASTEXITCODE -eq 0 -and $cliOut) {
+                $parsed = @($cliOut -split "`n" |
+                            ForEach-Object { ($_ -split '\s+')[0] } |
+                            Where-Object { $_ -and $_ -ne 'NAME' })
+                if ($parsed.Count -gt 0) { $listing = $parsed }
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
     $hints = @()
     $near = Get-ClosestTag -Want $Model -Tags $tags
@@ -262,6 +297,15 @@ function Test-IsBinary {
         $buf = New-Object byte[] $n
         [void]$fs.Read($buf, 0, $n)
     } finally { $fs.Dispose() }
+    # Windows PowerShell 5.1 '>' / Out-File defaults to UTF-16 LE with a BOM,
+    # which contains NUL bytes for ASCII text. ReadAllText decodes UTF-16 BOMs
+    # cleanly, so do not misclassify UTF-16 LE/BE BOM files as binary.
+    if ($n -ge 2) {
+        $isUtf32Le = ($n -ge 4 -and $buf[0] -eq 0xFF -and $buf[1] -eq 0xFE -and $buf[2] -eq 0x00 -and $buf[3] -eq 0x00)
+        if (-not $isUtf32Le -and (($buf[0] -eq 0xFF -and $buf[1] -eq 0xFE) -or ($buf[0] -eq 0xFE -and $buf[1] -eq 0xFF))) {
+            return $false
+        }
+    }
     return ($buf -contains 0)
 }
 
@@ -288,7 +332,7 @@ $requested = @()
 foreach ($f in $Files) {
     if (-not $f) { continue }
     if ($f -match ',' -and -not (Test-Path -LiteralPath $f)) {
-        $requested += ($f -split ',' | Where-Object { $_ })
+        $requested += ($f -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     } else {
         $requested += $f
     }
@@ -456,7 +500,7 @@ try {
 
     $status = 0
     if ($ex.Response) { try { $status = [int]$ex.Response.StatusCode } catch { } }
-    $detail = Get-HttpErrorBody $ex
+    $detail = Get-HttpErrorBody $_
 
     if ($status -eq 404 -or $detail -match 'not found' -or $msg -match 'not found') {
         Stop-WithError 4 "model '$resolved' was rejected by the server" @(
@@ -489,6 +533,12 @@ if ($NumCtx -gt 0) {
     $completTok = [int]$r.eval_count
     $finish     = $r.done_reason
 } else {
+    if (-not $r.choices -or $r.choices.Count -eq 0) {
+        Stop-WithError 6 "unexpected reply from $uri - missing choices array" @(
+            'Something other than Ollama may be answering on that port.'
+            "Confirm with:  curl $OllamaHost/api/version"
+        )
+    }
     $choice     = $r.choices[0]
     $content    = $choice.message.content
     $reasoning  = $choice.message.reasoning
@@ -579,5 +629,7 @@ if ($Json) {
     Write-StdOut ($content + [Environment]::NewLine)
 }
 
-Restore-ConsoleEncoding
+} finally {
+    Restore-ConsoleEncoding
+}
 exit 0

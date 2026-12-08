@@ -25,8 +25,17 @@ $smi = Get-Command nvidia-smi -ErrorAction Ignore
 if ($smi) {
     # nvidia-smi is authoritative. Win32_VideoController.AdapterRAM is a uint32
     # and silently wraps at 4 GB, so it reports "4 GB" for any larger card.
-    $q = & nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits 2>$null
-    if ($LASTEXITCODE -eq 0 -and $q) {
+    # Relax ErrorActionPreference around 2>$null: on PS 5.1, redirecting native
+    # stderr under Stop turns any driver error into a terminating exception.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $q = & nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits 2>$null
+        $smiCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($smiCode -eq 0 -and $q) {
         $f = ($q | Select-Object -First 1) -split '\s*,\s*'
         $gpu.name        = $f[0]
         $gpu.vramTotalMB = [int]$f[1]
@@ -52,8 +61,10 @@ $dimms    = @(Get-CimInstance Win32_PhysicalMemory)
 $totalRam = [math]::Round(((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB), 1)
 $speed    = 0
 if ($dimms.Count -gt 0) {
-    $speeds = $dimms | ForEach-Object { if ($_.ConfiguredClockSpeed) { [int]$_.ConfiguredClockSpeed } else { [int]$_.Speed } }
-    $speed  = ($speeds | Measure-Object -Minimum).Minimum   # slowest stick sets the pace
+    $speeds = @($dimms | ForEach-Object { if ($_.ConfiguredClockSpeed) { [int]$_.ConfiguredClockSpeed } else { [int]$_.Speed } } | Where-Object { $_ -gt 0 })
+    if ($speeds.Count -gt 0) {
+        $speed = ($speeds | Measure-Object -Minimum).Minimum   # slowest stick sets the pace
+    }
 }
 
 # Channels: infer from DeviceLocator/BankLabel ("ChannelA-DIMM0"). Populated DIMM
@@ -131,9 +142,11 @@ $plans = @{
 }
 $plan = $plans[$tier]
 
-# qwen3-coder-next is 52 GB at Q4 - only sane with lots of system RAM to spare.
+# qwen3-coder-next is ~48 GB at Q4 - only sane with >=64 GB system RAM.
+# Threshold is 60 GB because Windows TotalPhysicalMemory reports usable OS RAM
+# after BIOS/hardware reserves (~63.5-63.9 GB on a 64 GB box, 127.3 on 128 GB).
 $notes = New-Object System.Collections.Generic.List[string]
-if ($plan.agent -like 'qwen3-coder-next*' -and $ram.totalGB -lt 64) {
+if ($plan.agent -like 'qwen3-coder-next*' -and $ram.totalGB -lt 60) {
     $plan.agent = 'qwen3-coder:30b'
     $notes.Add("Downgraded agent to qwen3-coder:30b - qwen3-coder-next needs >=64 GB RAM, found $($ram.totalGB) GB.")
 }

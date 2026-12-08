@@ -133,7 +133,7 @@ models:
       - apply
   - name: Tab autocomplete
     provider: ollama
-    model: qwen2.5-coder:1.5b-base
+    model: qwen-fim
     apiBase: http://localhost:11434
     roles:
       - autocomplete
@@ -149,8 +149,9 @@ Valid roles: `chat`, `autocomplete`, `embed`, `rerank`, `edit`, `apply`,
 
 > **Autocomplete must use a `-base` model.** Base models are trained for
 > fill-in-the-middle. An instruct model will write chat prose into your source
-> file. `qwen2.5-coder:1.5b-base` is small enough to co-exist with a loaded agent
-> model; use `3b-base` if you have VRAM to spare.
+> file. `configure-clients.ps1` prefers the `qwen-fim` alias (which wraps
+> `qwen2.5-coder:3b-base` or `1.5b-base` with `num_ctx 4096` to avoid wasting
+> VRAM) and falls back to the raw `-base` tag if the alias is absent.
 
 Codebase indexing needs an `embed`-role model — not configured by default to
 avoid another download. Add `nomic-embed-text` if you want semantic search.
@@ -248,5 +249,6 @@ A measured single-file edit through Qwen Code + `qwen-coder` on the reference
 machine took **487 seconds**. Local agents on modest hardware suit background
 chores — boilerplate, tests, docs, commit messages — not interactive pairing.
 
-On a 24 GB card the same work runs roughly 25× faster and the calculus changes
-completely. See [hardware-sizing.md](hardware-sizing.md).
+On a 24 GB card the calculus changes completely: `qwen-coder` jumps ~12×
+(13.5 → 166.4 tok/s, measured on an RTX 3090) and the dense `qwen38-27b` jumps
+~30× (1.39 → 41.2 tok/s). See [hardware-sizing.md](hardware-sizing.md).

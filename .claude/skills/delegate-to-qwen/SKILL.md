@@ -21,7 +21,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ask-qwen.ps1 -Pr
 | Flag | Use |
 |---|---|
 | `-Prompt` | Required. The whole task, self-contained. |
-| `-Model` | `qwen38-9b` (default), `qwen-coder`, `qwen38-27b`. Name it explicitly. A bare alias resolves to `:latest`; `QWEN_DELEGATE_MODEL` overrides the default. |
+| `-Model` | First installed of `qwen38-9b`, `qwen-coder`, `qwen38-27b`, `qwen-coder-next` (overridden by `QWEN_DELEGATE_MODEL`). Name it explicitly. A bare alias resolves to `:latest`. |
 | `-Files` | **Comma-separated, one argument**: `-Files a.py,b.py`. `powershell.exe -File` collapses that into a single string, so the script splits on comma when the literal path does not exist. Literal paths only - wildcards are not expanded. Contents are attached, so do not paste them into `-Prompt` as well. |
 | `-System` | Role and output-format instruction, kept out of the task text. |
 | `-MaxTokens` | Default 2048. On a thinking model this is a **total** budget, spent on reasoning first - see below. |
@@ -129,10 +129,11 @@ Before the first delegation in a session:
    `-Models` benchmarks **every** qwen alias including `qwen38-27b`, which at
    1.39 tok/s costs about two minutes on its own.
 
-On a stronger box a 24 GB card holds the dense 27B entirely in VRAM, taking it
-from ~1.4 to roughly 30-45 tok/s. That is a projection, not a measurement, but it
-promotes `qwen38-27b` from useless to worth calling. The decision flips on
-hardware alone.
+On a stronger box a 24 GB card holds both `qwen-coder` and the dense 27B
+entirely in VRAM: measured on the RTX 3090 box at ctx 32768, `qwen-coder` hits
+**166.4 tok/s** and `qwen38-27b` hits **41.2 tok/s** (up from 1.39 offloaded),
+promoting `qwen38-27b` from unusable to worth calling. The decision flips on
+hardware alone; still benchmark the current box rather than quoting either one.
 
 Reference-box figures, measured, for calibration only. Divide your budget by the
 rate before committing - and divide **total generated tokens**, not answer

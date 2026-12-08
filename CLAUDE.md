@@ -139,7 +139,7 @@ when each option is the wrong one: `docs/delegation.md`.
 - **Qwen3-Coder-30B is MoE with 3B active** (A3B). It is *bigger on disk* than
   the dense 27B yet **runs ~5× faster** when both spill to RAM, because only
   ~1.5 GB of weights move per token.
-- **Qwen3-Coder-Next is 80B total / 3B active**, 52 GB at Q4 — needs ≥64 GB RAM.
+- **Qwen3-Coder-Next is 80B total / 3B active**, ~48 GB at Q4 — needs ≥64 GB RAM.
 - Qwen3.8 uses **hybrid attention**: 48 of 64 layers are Gated DeltaNet (linear,
   constant recurrent state). Consequence: the KV cache stays small at long
   context, so context length is cheaper than on a normal transformer.
@@ -323,7 +323,10 @@ Working non-interactive form: `qwen -m <model> -p "<task>" [-o text]`.
    the registry.
 5. **Large HF pulls can die with `context deadline exceeded`** after reaching
    100%. The blob is complete and valid on disk; only the manifest is missing.
-   Do **not** re-download — use `import-local-gguf.ps1`. Ollama dedupes by digest.
+   Do **not** re-download — use `import-local-gguf.ps1`. Note that Ollama
+   rewrites metadata during import, producing a new digest rather than
+   deduplicating, so delete the unreferenced orphan blob afterwards to reclaim
+   the space (see `docs/troubleshooting.md`).
 6. **Verify an HF tag before a long download:**
    `https://huggingface.co/v2/{repo}/manifests/{tag}` returns layer sizes. Costs
    one second and catches typos before 16 GB.

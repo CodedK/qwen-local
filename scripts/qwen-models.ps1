@@ -24,6 +24,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$OllamaHost = $OllamaHost.TrimEnd('/')
 
 $ollama = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"
 if (-not (Test-Path $ollama)) {
@@ -43,11 +44,26 @@ try {
 }
 
 # MODIFIED is rendered relative ("2 hours ago") only by the CLI, so join it in.
+# Point OLLAMA_HOST at -OllamaHost so remote servers do not show local data, and
+# relax ErrorActionPreference so a CLI failure degrades gracefully on PS 5.1.
 $modified = @{}
 if ($ollama) {
-    (& $ollama list) -split "`n" | Select-Object -Skip 1 | ForEach-Object {
-        $col = $_ -split '\s{2,}'
-        if ($col.Count -ge 4) { $modified[$col[0].Trim()] = $col[3].Trim() }
+    $prevHost = $env:OLLAMA_HOST
+    $prevEap  = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $env:OLLAMA_HOST = $OllamaHost
+        $cliOut = & $ollama list 2>$null
+        if ($LASTEXITCODE -eq 0 -and $cliOut) {
+            $cliOut -split "`n" | Select-Object -Skip 1 | ForEach-Object {
+                $col = $_ -split '\s{2,}'
+                if ($col.Count -ge 4) { $modified[$col[0].Trim()] = $col[3].Trim() }
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($null -eq $prevHost) { Remove-Item env:OLLAMA_HOST -ErrorAction Ignore }
+        else { $env:OLLAMA_HOST = $prevHost }
     }
 }
 
@@ -65,10 +81,11 @@ foreach ($m in $tags.models) {
         modified = $modified[$m.name]
     }
 }
-$rows = $rows | Sort-Object { $_.name }
+$rows = @($rows | Sort-Object { $_.name })
 
 if ($Json) {
-    $rows | ConvertTo-Json -Depth 4
+    # -InputObject @(...) keeps 0- and 1-item outputs as a JSON array on PS 5.1.
+    ConvertTo-Json -InputObject @($rows) -Depth 4
     exit 0
 }
 
@@ -80,5 +97,5 @@ if ($rows.Count -eq 0) {
     exit 0
 }
 $rows | ForEach-Object { [pscustomobject]$_ } | Format-Table -AutoSize
-Write-Host '  tools=True is required for agentic file editing; MoE (qwen3moe) survives offloading.' -ForegroundColor DarkGray
+Write-Host '  tools=True is required for agentic file editing; MoE (qwen3moe/qwen3next) survives offloading.' -ForegroundColor DarkGray
 Write-Host ''

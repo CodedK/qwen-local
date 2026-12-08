@@ -72,7 +72,7 @@ exist.
 | Flag | Default | Notes |
 |---|---|---|
 | `-Prompt` | required | The whole task, self-contained. Qwen sees no session history. |
-| `-Model` | `$env:QWEN_DELEGATE_MODEL`, else `qwen38-9b` | A bare alias resolves to `<alias>:latest`. An unknown tag exits 4 and suggests the closest installed one. |
+| `-Model` | `$env:QWEN_DELEGATE_MODEL`, else first installed of `qwen38-9b`, `qwen-coder`, `qwen38-27b`, `qwen-coder-next` | A bare alias resolves to `<alias>:latest`. An unknown tag exits 4 and suggests the closest installed one. |
 | `-Files` | none | Attached as fenced blocks ahead of a `--- TASK ---` marker; the prompt goes last. |
 | `-System` | built in | A "script, not a chat window" system prompt. Override it to fix the role and output format. |
 | `-MaxTokens` | 2048 | On a thinking model this is the **total** budget, and reasoning is spent first. |
@@ -364,8 +364,8 @@ is VRAM-starved, so its numbers are a floor, not a forecast.
 |---|---|---|---|
 | **< 8 GB** | `qwen38-9b`, short context only | Collapses as soon as the KV cache pushes it out of VRAM | **A only.** C is impractical. |
 | **8-12 GB** | `qwen38-9b` at `num_ctx <= 16384` is the workhorse | **MEASURED:** `qwen38-9b` 43.4 tok/s @ ctx 8192 and 39.8 @ 16384. `qwen-coder` **13.5** @ ctx 32768 (69% CPU). `qwen38-27b` **1.39** @ ctx 16384, effectively unusable | A, plus B for ergonomics. **C costs about 487 s per small edit, MEASURED.** |
-| **16-24 GB** | `qwen-coder`, fully resident | **PROJECTED:** a large speedup over 13.5 tok/s once nothing spills to system RAM. Not measured here | A, B, and C becomes reasonable. |
-| **>= 24 GB** | the dense `qwen38-27b` fits entirely in VRAM | **PROJECTED:** roughly 30-45 tok/s, against 1.39 offloaded. Not measured here | All three. B and C both become genuinely pleasant. |
+| **16-20 GB** | `qwen-coder`, mostly/fully resident | **PROJECTED:** a large speedup over 13.5 tok/s once little or nothing spills to system RAM. Not measured here | A, B, and C becomes reasonable. |
+| **>= 24 GB** | `qwen-coder` and dense `qwen38-27b` both fit 100% in VRAM | **MEASURED (RTX 3090 24 GB, ctx 32768):** `qwen-coder` **166.4 tok/s** (177.1 prompt), `qwen38-27b` **41.2 tok/s** (331.5 prompt), `qwen-coder-next` **41.1 tok/s** at 57% CPU (5.6 prompt) | All three. B and C both become genuinely pleasant. |
 
 At >= 24 GB with **>= 64 GB of system RAM**, consider Qwen3-Coder-Next - 80B
 total, 3B active, 48 GB at Q4. **You have to pull it yourself at this size.**
@@ -383,10 +383,12 @@ It will not fit in 24 GB of VRAM, so it runs hybrid - roughly half on the card,
 half streamed from system RAM. That is survivable only because it is MoE with 3B
 active; do not try the same with a dense model of that size.
 
-**Only the 8-12 GB row is measured**, on the reference machine: RTX 2060 SUPER
-8 GB, i7-7700, 64 GB DDR4-2133 dual-channel. **Every row below it is a projection
-from the bandwidth model in [hardware-sizing.md](hardware-sizing.md), not a
-measurement.** Do not quote a projection as a result.
+The 8-12 GB row is measured on the reference box (RTX 2060 SUPER 8 GB, i7-7700,
+64 GB DDR4-2133 dual-channel), and the >= 24 GB row is measured on the RTX 3090
+box (24 GB, Core Ultra 9 285K, 128 GB DDR5-4400 dual-channel). The 16-20 GB row
+remains a projection from the bandwidth model in
+[hardware-sizing.md](hardware-sizing.md). Always benchmark your own box rather
+than quoting either machine's numbers.
 
 Measure your own box instead. Two models, about a minute:
 

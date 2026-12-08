@@ -45,8 +45,15 @@ if ($Only) {
     $targets = @($hw.recommended.agent, $hw.recommended.uncensored, $hw.recommended.autocomplete)
 
     if ($All) {
-        $big = 'hf.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:noMTP-Q4_K_M'
-        if ($targets -notcontains $big) { $targets += $big }
+        # -All ensures both uncensored sizes (9B and 27B) are installed.
+        # On smaller tiers the plan chose 9B, so add 27B; on >=14 GB tiers the
+        # plan already chose a 27B quant, so add 9B instead of pulling a second 27B.
+        $extra = if ($hw.recommended.uncensored -match 'Qwen3\.8-27B') {
+            'hf.co/mradermacher/Qwen3.8-9B-heretic-uncensored-GGUF:Q4_K_M'
+        } else {
+            'hf.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:noMTP-Q4_K_M'
+        }
+        if ($targets -notcontains $extra) { $targets += $extra }
     }
 }
 $targets = $targets | Where-Object { $_ } | Select-Object -Unique
@@ -95,3 +102,4 @@ if ($failed.Count -gt 0) {
 
 Write-Host ''
 & $ollama list
+if ($failed.Count -gt 0) { exit 1 }

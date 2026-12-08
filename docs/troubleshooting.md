@@ -7,8 +7,11 @@ worked. Ordered roughly by how likely you are to meet it.
 
 ## A model that "fits in VRAM" is catastrophically slow
 
-**Symptom.** `ollama ps` reports `100% GPU`, but generation crawls — single-digit
-or fractional tokens/sec, while prompt evaluation looks normal.
+**Symptom.** `ollama ps` reports `100% GPU`, but throughput collapses —
+generation drops an order of magnitude (or fractional tok/s on a small card),
+and **prompt evaluation drops into single digits** (on the RTX 3090 box:
+generation fell 12× from 166 to 13.1 tok/s while prompt eval fell **98×** from
+177 to 1.8 tok/s).
 
 **Cause.** On Windows, overshooting VRAM does **not** fail. The WDDM driver
 silently spills the excess into system RAM and shuttles it over PCIe every token.
@@ -26,8 +29,11 @@ Ollama believes it placed everything on the GPU, so it keeps reporting `100% GPU
 Note 24576 is *slower than* 32768. At 32768 Ollama honestly offloads layers to
 CPU; at 24576 it thinks everything fits and the driver thrashes instead.
 
-**Fix.** Lower `num_ctx` until throughput recovers. Leave ~1.5 GB of VRAM free for
-the desktop. This is the single most common cause of "why is my local model
+**Fix.** First close VRAM-heavy desktop apps (browsers, editors, Electron apps)
+and re-run — if a busy desktop pushed an otherwise-fitting model past VRAM,
+freeing VRAM fixes it without shrinking context. If it still pages on an idle
+desktop, lower `num_ctx` until throughput recovers. Leave ~1.5 GB of VRAM free
+for the desktop. This is the single most common cause of "why is my local model
 useless".
 
 ---
